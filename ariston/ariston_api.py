@@ -53,6 +53,7 @@ class AristonAPI:
         password: str,
         api_url: str = ARISTON_API_URL,
         user_agent: str = ARISTON_USER_AGENT,
+        max_retries: int = 3,
     ) -> None:
         """Constructor for Ariston API."""
         self.__username = username
@@ -60,6 +61,22 @@ class AristonAPI:
         self.__api_url = api_url
         self.__token = ""
         self.__user_agent = user_agent
+        self.__max_retries = max_retries
+
+    @staticmethod
+    def __retry_after_seconds(header_value: Optional[str], retry_count: int) -> float:
+        """Compute how long to wait after a 429, honoring Retry-After if present."""
+        if header_value is not None:
+            try:
+                return max(float(header_value), 1.0)
+            except ValueError:
+                pass
+        return AristonAPI.__backoff_seconds(retry_count)
+
+    @staticmethod
+    def __backoff_seconds(retry_count: int) -> float:
+        """Exponential backoff with a low cap, e.g. 2s, 4s, 8s..."""
+        return min(2 ** (retry_count + 1), 30)
 
     def connect(self) -> bool:
         """Login to ariston cloud and get token"""
@@ -468,6 +485,7 @@ class AristonAPI:
         params: Optional[dict[str, Any]] = None,
         body: Any = None,
         is_retry: bool = False,
+        retry_count: int = 0,
     ) -> Optional[dict[str, Any]]:
         """Request with requests"""
         headers: dict[str, Any] = {
@@ -482,7 +500,7 @@ class AristonAPI:
             params,
         )
         response = requests.request(
-            method, path, params=params, json=body, headers=headers, timeout=30000
+            method, path, params=params, json=body, headers=headers, timeout=30
         )
         if not response.ok:
             match response.status_code:
@@ -496,7 +514,38 @@ class AristonAPI:
                     return None
                 case 429:
                     content = response.content.decode()
-                    raise ConnectionException(response.status_code, content)
+                    if retry_count >= self.__max_retries:
+                        raise ConnectionException(response.status_code, content)
+                    wait_seconds = self.__retry_after_seconds(
+                        response.headers.get("Retry-After"), retry_count
+                    )
+                    _LOGGER.warning(
+                        "Ariston cloud rate-limited request (429), "
+                        "retrying in %s s (attempt %s/%s)",
+                        wait_seconds,
+                        retry_count + 1,
+                        self.__max_retries,
+                    )
+                    time.sleep(wait_seconds)
+                    return self.__request(
+                        method, path, params, body, is_retry, retry_count + 1
+                    )
+                case _ if response.status_code >= 500:
+                    if retry_count >= self.__max_retries:
+                        raise ConnectionException(response.status_code)
+                    wait_seconds = self.__backoff_seconds(retry_count)
+                    _LOGGER.warning(
+                        "Ariston cloud returned %s, retrying in %s s "
+                        "(attempt %s/%s)",
+                        response.status_code,
+                        wait_seconds,
+                        retry_count + 1,
+                        self.__max_retries,
+                    )
+                    time.sleep(wait_seconds)
+                    return self.__request(
+                        method, path, params, body, is_retry, retry_count + 1
+                    )
                 case _:
                     if not is_retry:
                         time.sleep(5)
@@ -930,6 +979,7 @@ class AristonAPI:
         params: Optional[dict[str, Any]] = None,
         body: Any = None,
         is_retry: bool = False,
+        retry_count: int = 0,
     ) -> Optional[dict[str, Any]]:
         """Async request with aiohttp"""
         headers: dict[str, Any] = {
@@ -944,7 +994,9 @@ class AristonAPI:
             params,
         )
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=30)
+        ) as session:
             response = await session.request(
                 method, path, params=params, json=body, headers=headers
             )
@@ -965,7 +1017,38 @@ class AristonAPI:
                         return None
                     case 429:
                         content = await response.content.read()
-                        raise ConnectionException(response.status, content)
+                        if retry_count >= self.__max_retries:
+                            raise ConnectionException(response.status, content)
+                        wait_seconds = self.__retry_after_seconds(
+                            response.headers.get("Retry-After"), retry_count
+                        )
+                        _LOGGER.warning(
+                            "Ariston cloud rate-limited request (429), "
+                            "retrying in %s s (attempt %s/%s)",
+                            wait_seconds,
+                            retry_count + 1,
+                            self.__max_retries,
+                        )
+                        await asyncio.sleep(wait_seconds)
+                        return await self.__async_request(
+                            method, path, params, body, is_retry, retry_count + 1
+                        )
+                    case _ if response.status >= 500:
+                        if retry_count >= self.__max_retries:
+                            raise ConnectionException(response.status)
+                        wait_seconds = self.__backoff_seconds(retry_count)
+                        _LOGGER.warning(
+                            "Ariston cloud returned %s, retrying in %s s "
+                            "(attempt %s/%s)",
+                            response.status,
+                            wait_seconds,
+                            retry_count + 1,
+                            self.__max_retries,
+                        )
+                        await asyncio.sleep(wait_seconds)
+                        return await self.__async_request(
+                            method, path, params, body, is_retry, retry_count + 1
+                        )
                     case _:
                         if not is_retry:
                             await asyncio.sleep(5)

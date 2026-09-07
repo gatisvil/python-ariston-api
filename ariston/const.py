@@ -102,6 +102,12 @@ class Weather(Enum):
     WINDY = 8
     CLEAR_BY_NIGHT = 129
     VARIABLE_BY_NIGHT = 130
+    CLOUDY_BY_NIGHT = 131
+    RAINY_BY_NIGHT = 132
+    RAINSTORM_BY_NIGHT = 133
+    SNOW_BY_NIGHT = 134
+    FOG_BY_NIGHT = 135
+    WINDY_BY_NIGHT = 136
 
 
 @unique
@@ -551,6 +557,8 @@ class DeviceProperties(ExtendedStrEnum):
     PLANT_MODE = "PlantMode"
     IS_FLAME_ON = "IsFlameOn"
     IS_HEATING_PUMP_ON = "IsHeatingPumpOn"
+    IS_RESISTOR_ON = "IsResistorOn"
+    IS_DHW_BOOST = "IsDhwBoost"
     HOLIDAY = "Holiday"
     OUTSIDE_TEMP = "OutsideTemp"
     WEATHER = "Weather"

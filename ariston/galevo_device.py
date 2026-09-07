@@ -24,6 +24,7 @@ from .const import (
     ZoneAttribute,
     ZoneMode,
     MenuItemNames,
+    Weather,
 )
 from .device import AristonDevice
 
@@ -353,6 +354,143 @@ class AristonGalevoDevice(AristonDevice):
         return self._get_item_by_id(DeviceProperties.IS_QUIET, PropertyType.VALUE)
 
     @property
+    def weather_value(self) -> Optional[str]:
+        """Get weather condition value.
+
+        Decoded via the ``Weather`` enum (e.g. code 3 -> "CLOUDY").
+        Returns None for any code not in the enum, rather than the raw
+        number — Ariston's cloud has been observed returning codes not
+        yet mapped here (e.g. "night" variants), and returning an
+        unmapped value would break HA's enum-typed sensor validation.
+        """
+        raw = self._get_item_by_id(DeviceProperties.WEATHER, PropertyType.VALUE)
+        if raw is None:
+            return None
+        try:
+            return Weather(int(raw)).name
+        except ValueError:
+            _LOGGER.warning(
+                "Unknown weather code %s from Ariston API - not yet mapped "
+                "in the Weather enum",
+                raw,
+            )
+            return None
+
+    @property
+    def dhw_time_prog_comfort_temp_value(self) -> Optional[float]:
+        """Get DHW time-program comfort temperature value"""
+        return self._get_item_by_id(
+            DeviceProperties.DHW_TIMEPROG_COMFORT_TEMP, PropertyType.VALUE
+        )
+
+    @property
+    def dhw_time_prog_comfort_temp_min(self) -> Optional[float]:
+        """Get DHW time-program comfort temperature minimum"""
+        return self._get_item_by_id(
+            DeviceProperties.DHW_TIMEPROG_COMFORT_TEMP, PropertyType.MIN
+        )
+
+    @property
+    def dhw_time_prog_comfort_temp_max(self) -> Optional[float]:
+        """Get DHW time-program comfort temperature maximum"""
+        return self._get_item_by_id(
+            DeviceProperties.DHW_TIMEPROG_COMFORT_TEMP, PropertyType.MAX
+        )
+
+    async def async_set_dhw_time_prog_comfort_temp(self, temperature: float):
+        """Async set DHW time-program comfort temperature"""
+        await self.async_set_item_by_id(
+            DeviceProperties.DHW_TIMEPROG_COMFORT_TEMP, temperature
+        )
+
+    @property
+    def dhw_time_prog_economy_temp_value(self) -> Optional[float]:
+        """Get DHW time-program economy temperature value"""
+        return self._get_item_by_id(
+            DeviceProperties.DHW_TIMEPROG_ECONOMY_TEMP, PropertyType.VALUE
+        )
+
+    @property
+    def dhw_time_prog_economy_temp_min(self) -> Optional[float]:
+        """Get DHW time-program economy temperature minimum"""
+        return self._get_item_by_id(
+            DeviceProperties.DHW_TIMEPROG_ECONOMY_TEMP, PropertyType.MIN
+        )
+
+    @property
+    def dhw_time_prog_economy_temp_max(self) -> Optional[float]:
+        """Get DHW time-program economy temperature maximum"""
+        return self._get_item_by_id(
+            DeviceProperties.DHW_TIMEPROG_ECONOMY_TEMP, PropertyType.MAX
+        )
+
+    async def async_set_dhw_time_prog_economy_temp(self, temperature: float):
+        """Async set DHW time-program economy temperature"""
+        await self.async_set_item_by_id(
+            DeviceProperties.DHW_TIMEPROG_ECONOMY_TEMP, temperature
+        )
+
+    @property
+    def buffer_time_prog_comfort_heating_temp_value(self) -> Optional[float]:
+        """Get buffer time-program comfort heating temperature value"""
+        return self._get_item_by_id(
+            DeviceProperties.BUFFER_TIME_PROG_COMFORT_HEATING_TEMP,
+            PropertyType.VALUE,
+        )
+
+    @property
+    def buffer_time_prog_comfort_heating_temp_min(self) -> Optional[float]:
+        """Get buffer time-program comfort heating temperature minimum"""
+        return self._get_item_by_id(
+            DeviceProperties.BUFFER_TIME_PROG_COMFORT_HEATING_TEMP, PropertyType.MIN
+        )
+
+    @property
+    def buffer_time_prog_comfort_heating_temp_max(self) -> Optional[float]:
+        """Get buffer time-program comfort heating temperature maximum"""
+        return self._get_item_by_id(
+            DeviceProperties.BUFFER_TIME_PROG_COMFORT_HEATING_TEMP, PropertyType.MAX
+        )
+
+    async def async_set_buffer_time_prog_comfort_heating_temp(
+        self, temperature: float
+    ):
+        """Async set buffer time-program comfort heating temperature"""
+        await self.async_set_item_by_id(
+            DeviceProperties.BUFFER_TIME_PROG_COMFORT_HEATING_TEMP, temperature
+        )
+
+    @property
+    def buffer_time_prog_economy_heating_temp_value(self) -> Optional[float]:
+        """Get buffer time-program economy heating temperature value"""
+        return self._get_item_by_id(
+            DeviceProperties.BUFFER_TIME_PROG_ECONOMY_HEATING_TEMP,
+            PropertyType.VALUE,
+        )
+
+    @property
+    def buffer_time_prog_economy_heating_temp_min(self) -> Optional[float]:
+        """Get buffer time-program economy heating temperature minimum"""
+        return self._get_item_by_id(
+            DeviceProperties.BUFFER_TIME_PROG_ECONOMY_HEATING_TEMP, PropertyType.MIN
+        )
+
+    @property
+    def buffer_time_prog_economy_heating_temp_max(self) -> Optional[float]:
+        """Get buffer time-program economy heating temperature maximum"""
+        return self._get_item_by_id(
+            DeviceProperties.BUFFER_TIME_PROG_ECONOMY_HEATING_TEMP, PropertyType.MAX
+        )
+
+    async def async_set_buffer_time_prog_economy_heating_temp(
+        self, temperature: float
+    ):
+        """Async set buffer time-program economy heating temperature"""
+        await self.async_set_item_by_id(
+            DeviceProperties.BUFFER_TIME_PROG_ECONOMY_HEATING_TEMP, temperature
+        )
+
+    @property
     def ch_flow_setpoint_temp_value(self) -> str:
         """Get central heating flow setpoint temperature value"""
         return self._get_item_by_id(
@@ -396,6 +534,30 @@ class AristonGalevoDevice(AristonDevice):
         """Get is heating pump on value"""
         return self._get_item_by_id(
             DeviceProperties.IS_HEATING_PUMP_ON, PropertyType.VALUE
+        )
+
+    @property
+    def is_resistor_on_value(self) -> bool:
+        """Get is backup electric resistor on value"""
+        return self._get_item_by_id(
+            DeviceProperties.IS_RESISTOR_ON, PropertyType.VALUE
+        )
+
+    @property
+    def is_dhw_boost_on_value(self) -> bool:
+        """Get DHW boost on value"""
+        return self._get_item_by_id(DeviceProperties.IS_DHW_BOOST, PropertyType.VALUE)
+
+    async def async_set_dhw_boost(self, boost_on: bool) -> None:
+        """Async set DHW boost on/off"""
+        await self.async_set_item_by_id(
+            DeviceProperties.IS_DHW_BOOST, 1.0 if boost_on else 0.0
+        )
+
+    def set_dhw_boost(self, boost_on: bool) -> None:
+        """Set DHW boost on/off"""
+        self.set_item_by_id(
+            DeviceProperties.IS_DHW_BOOST, 1.0 if boost_on else 0.0
         )
 
     @property
