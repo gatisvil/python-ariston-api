@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import re
 import time
 from typing import Any, Optional
 
@@ -24,12 +26,18 @@ from .const import (
     ARISTON_TIME_PROGS,
     ARISTON_VELIS,
     ARISTON_MENU_ITEMS,
+    ARISTON_R2_HOME,
+    ARISTON_R2_LOGIN_PAGE,
+    ARISTON_R2_SLP_GET_DATA,
+    ARISTON_R2_SLP_SET_DATA,
+    ARISTON_R2_USER_AGENT,
     BsbOperativeMode,
     BsbZoneMode,
     DeviceFeatures,
     DeviceProperties,
     LydosPlantMode,
     NuosSplitOperativeMode,
+    NuosSplitPlantMode,
     PlantData,
     ThermostatProperties,
     WaterHeaterMode,
@@ -39,9 +47,95 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+_RATE_LIMIT_RE = re.compile(rb"blocked for (\d+) seconds", re.IGNORECASE)
+_RATE_LIMIT_WAIT_LOG = "Rate limited (429) for %s seconds; waiting it out"
+_UNPARSABLE_COOLDOWN_BASE_SECONDS = 60
+_UNPARSABLE_COOLDOWN_MAX_SECONDS = 600
+_INCOMPLETE_MENU_CACHE_TTL_SECONDS = 3600
+
+
+def _parse_block_seconds(content: bytes) -> Optional[int]:
+    """Extract the block duration in seconds from a 429 response body."""
+    match = _RATE_LIMIT_RE.search(content)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def _parse_retry_after_seconds(headers: Any) -> Optional[int]:
+    """Extract an integer Retry-After delay in seconds from response headers."""
+    if not headers or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Retry-After")
+    if not isinstance(raw, str):
+        return None
+    raw = raw.strip()
+    if raw.isdigit():
+        return max(1, int(raw))
+    return None
+
+
+def _raise_unless_http_500(error: ConnectionException) -> None:
+    """Re-raise ConnectionException unless its status code is HTTP 500."""
+    if error.args[:1] != (500,):
+        raise error
+
+
+def _record_menu_item_response(
+    additional_items: list[dict[str, Any]],
+    group_ids: list[int],
+    group_queries: list[str],
+    menu_item: MenuItemNames,
+    item_response: list[dict[str, Any]] | None,
+) -> None:
+    """Collect a single split menu-item payload into the current group results."""
+    if item_response:
+        additional_items.extend(item_response)
+        group_ids.extend(_collect_menu_item_ids(item_response, (menu_item,)))
+        group_queries.append(str(menu_item.value))
+
+
+def _record_menu_group_result(
+    items: list[dict[str, Any]],
+    discovered_ids: list[int],
+    working_queries: list[str],
+    additional_items: list[dict[str, Any]],
+    group_ids: list[int],
+    group_queries: list[str],
+) -> None:
+    """Append discovered menu-group items and queries when non-empty."""
+    if additional_items:
+        items.extend(additional_items)
+        discovered_ids.extend(group_ids)
+        working_queries.extend(group_queries)
+
+
+def _collect_menu_item_ids(
+    items: list[Any], fallback_group: tuple[MenuItemNames, ...] | None = None
+) -> list[int]:
+    """Extract integer item IDs from a menu-items payload."""
+    found = [
+        item["id"]
+        for item in items
+        if isinstance(item, dict) and isinstance(item.get("id"), int)
+    ]
+    if found or not items or fallback_group is None:
+        return found
+    return [menu_item.value for menu_item in fallback_group]
+
+
+def _menu_items_path(api_url: str, gw_id: str, menu_items_query: str) -> str:
+    """Build the menuItems endpoint URL for a gateway and comma-joined IDs."""
+    return f"{api_url}{ARISTON_MENU_ITEMS}/{gw_id}?menuItems={menu_items_query}"
+
 
 class ConnectionException(Exception):
     """When can not connect to Ariston cloud"""
+
+    def __init__(self, *args: Any, retry_after: Optional[float] = None) -> None:
+        """Initialize the connection exception with optional rate-limit delay."""
+        super().__init__(*args)
+        self.retry_after = retry_after
 
 
 class AristonAPI:
@@ -53,7 +147,6 @@ class AristonAPI:
         password: str,
         api_url: str = ARISTON_API_URL,
         user_agent: str = ARISTON_USER_AGENT,
-        max_retries: int = 3,
     ) -> None:
         """Constructor for Ariston API."""
         self.__username = username
@@ -61,22 +154,89 @@ class AristonAPI:
         self.__api_url = api_url
         self.__token = ""
         self.__user_agent = user_agent
-        self.__max_retries = max_retries
+        # Web-app (R2) cookie session; created lazily (aiohttp.CookieJar
+        # needs a running event loop) and logged in on first use.
+        self.__r2_cookies: Optional[aiohttp.CookieJar] = None
+        self.__r2_logged_in = False
+        # Per-instance 429 block window: instances for different accounts or
+        # API URLs must not silence each other; the three coordinators for
+        # one account still share one API instance.
+        self._blocked_until = 0.0
+        self._rate_limit_streak = 0
+        self._rate_limit_retry_epoch = 0
+        self._rate_limit_retry_in_flight = False
+        # Cached menu item query strings per gateway once hybrid discovery succeeds.
+        self._hybrid_menu_items: dict[str, tuple[str, ...]] = {}
+        self._hybrid_menu_grouped_mode: set[str] = set()
+        self._hybrid_menu_items_expires_at: dict[str, float] = {}
+        # Sync (requests) R2 web-app session; created lazily on first use.
+        self.__r2_requests_session: Optional[requests.Session] = None
 
-    @staticmethod
-    def __retry_after_seconds(header_value: Optional[str], retry_count: int) -> float:
-        """Compute how long to wait after a 429, honoring Retry-After if present."""
-        if header_value is not None:
-            try:
-                return max(float(header_value), 1.0)
-            except ValueError:
-                pass
-        return AristonAPI.__backoff_seconds(retry_count)
+    def _rate_limit_exception(self, payload: Any) -> ConnectionException:
+        """Build a 429 ConnectionException carrying the remaining block delay."""
+        remaining = self._blocked_until - time.time()
+        return ConnectionException(
+            429,
+            payload,
+            retry_after=remaining if remaining > 0 else None,
+        )
 
-    @staticmethod
-    def __backoff_seconds(retry_count: int) -> float:
-        """Exponential backoff with a low cap, e.g. 2s, 4s, 8s..."""
-        return min(2 ** (retry_count + 1), 30)
+    def _bump_rate_limit_cooldown(self, now: Optional[float] = None) -> None:
+        """Advance unparsable-429 streak and extend the shared block window."""
+        current_time = time.time() if now is None else now
+        self._rate_limit_streak += 1
+        cooldown = min(
+            _UNPARSABLE_COOLDOWN_MAX_SECONDS,
+            _UNPARSABLE_COOLDOWN_BASE_SECONDS
+            * (2 ** min(self._rate_limit_streak - 1, 4)),
+        )
+        _LOGGER.warning(
+            "Rate limited (429) without parsable block duration (streak %s); "
+            "cooling down for %s seconds",
+            self._rate_limit_streak,
+            cooldown,
+        )
+        self._blocked_until = max(self._blocked_until, current_time + cooldown)
+
+    def _prepare_rate_limit_retry(
+        self, content: bytes, headers: Any, is_retry: bool
+    ) -> Optional[tuple[int, int]]:
+        """Update rate-limit state and return the wait and epoch for a retry."""
+        now = time.time()
+        parsed = _parse_block_seconds(content)
+        if parsed is None:
+            parsed = _parse_retry_after_seconds(headers)
+
+        if parsed is None:
+            if now >= self._blocked_until:
+                self._bump_rate_limit_cooldown(now)
+            return None
+
+        wait_seconds = parsed + 1
+        _LOGGER.warning(_RATE_LIMIT_WAIT_LOG, wait_seconds)
+        self._blocked_until = max(self._blocked_until, now + wait_seconds)
+        if is_retry or self._rate_limit_retry_in_flight:
+            return None
+
+        return (math.ceil(self._blocked_until - now), self._rate_limit_retry_epoch)
+
+    def _claim_rate_limit_retry(self, epoch: int) -> bool:
+        """Claim the single post-sleep retry once the shared deadline has elapsed."""
+        if (
+            self._rate_limit_retry_in_flight
+            or self._rate_limit_retry_epoch != epoch
+            or time.time() < self._blocked_until
+        ):
+            return False
+        self._rate_limit_retry_epoch += 1
+        self._rate_limit_retry_in_flight = True
+        return True
+
+    def _r2_cookies(self) -> aiohttp.CookieJar:
+        """Lazily create the R2 cookie jar (requires a running loop)."""
+        if self.__r2_cookies is None:
+            self.__r2_cookies = aiohttp.CookieJar()
+        return self.__r2_cookies
 
     def connect(self) -> bool:
         """Login to ariston cloud and get token"""
@@ -95,6 +255,8 @@ class AristonAPI:
             return True
 
         except Exception as error:
+            if isinstance(error, ConnectionException) and error.args[:1] == (429,):
+                raise
             raise ConnectionException() from error
 
     def get_detailed_devices(self) -> list[Any]:
@@ -102,14 +264,14 @@ class AristonAPI:
         devices = self._get(f"{self.__api_url}{ARISTON_REMOTE}/{ARISTON_PLANTS}")
         if devices is not None:
             return list(devices)
-        return list()
+        return []
 
     def get_detailed_velis_devices(self) -> list[Any]:
         """Get detailed cloud devices"""
         devices = self._get(f"{self.__api_url}{ARISTON_VELIS}/{ARISTON_PLANTS}")
         if devices is not None:
             return list(devices)
-        return list()
+        return []
 
     def get_devices(self) -> list[Any]:
         """Get cloud devices"""
@@ -118,7 +280,7 @@ class AristonAPI:
         )
         if devices is not None:
             return list(devices)
-        return list()
+        return []
 
     def get_features_for_device(self, gw_id: str) -> dict[str, Any]:
         """Get features for the device"""
@@ -127,7 +289,7 @@ class AristonAPI:
         )
         if features is not None:
             return features
-        return dict()
+        return {}
 
     def get_energy_account(self, gw_id: str) -> dict[str, Any]:
         """Get energy account for the device"""
@@ -136,7 +298,7 @@ class AristonAPI:
         )
         if energy_account is not None:
             return energy_account
-        return dict()
+        return {}
 
     def get_consumptions_sequences(self, gw_id: str, usages: str) -> list[Any]:
         """Get consumption sequences for the device"""
@@ -145,7 +307,7 @@ class AristonAPI:
         )
         if consumptions_sequences is not None:
             return list(consumptions_sequences)
-        return list()
+        return []
 
     def get_consumptions_settings(self, gw_id: str) -> dict[str, Any]:
         """Get consumption settings"""
@@ -155,7 +317,7 @@ class AristonAPI:
         )
         if consumptions_settings is not None:
             return consumptions_settings
-        return dict()
+        return {}
 
     def set_consumptions_settings(
         self,
@@ -191,7 +353,7 @@ class AristonAPI:
         )
         if properties is not None:
             return properties
-        return dict()
+        return {}
 
     def get_bsb_plant_data(self, gw_id: str) -> dict[str, Any]:
         """Get BSB plant data."""
@@ -200,14 +362,14 @@ class AristonAPI:
         )
         if data is not None:
             return data
-        return dict()
+        return {}
 
     def get_velis_plant_data(self, plant_data: PlantData, gw_id: str) -> dict[str, Any]:
         """Get Velis properties"""
         data = self._get(f"{self.__api_url}{ARISTON_VELIS}/{plant_data.value}/{gw_id}")
         if data is not None:
             return data
-        return dict()
+        return {}
 
     def get_velis_plant_settings(
         self, plant_data: PlantData, gw_id: str
@@ -218,16 +380,132 @@ class AristonAPI:
         )
         if settings is not None:
             return settings
-        return dict()
+        return {}
 
-    def get_menu_items(self, gw_id: str) -> list[dict[str, Any]]:
-        """Get menu items"""
-        items = self._get(
-            f"{self.__api_url}{ARISTON_MENU_ITEMS}/{gw_id}?menuItems={MenuItemNames.values()}"
+    @staticmethod
+    def _build_hybrid_menu_query(
+        core_items: list[Any], discovered_ids: list[int]
+    ) -> str:
+        """Build a deduplicated comma-separated query preserving core menu items."""
+        core_ids = [
+            int(item_id) for item_id in MenuItemNames.core_values().split(",")
+        ]
+        ordered = list(
+            dict.fromkeys(
+                [*core_ids, *_collect_menu_item_ids(core_items), *discovered_ids]
+            )
         )
-        if items is not None:
-            return items
-        return list()
+        return ",".join(str(item_id) for item_id in ordered)
+
+    def _get_cached_menu_queries(
+        self, gw_id: str, include_hybrid_items: bool
+    ) -> Optional[tuple[str, ...]]:
+        """Return unexpired cached menu-item queries for a gateway, if any."""
+        if not include_hybrid_items:
+            return None
+        expires_at = self._hybrid_menu_items_expires_at.get(gw_id)
+        if expires_at is not None and time.time() >= expires_at:
+            self._hybrid_menu_items.pop(gw_id, None)
+            self._hybrid_menu_items_expires_at.pop(gw_id, None)
+            return None
+        return self._hybrid_menu_items.get(gw_id)
+
+    def _handle_cached_menu_error(
+        self, gw_id: str, error: ConnectionException
+    ) -> None:
+        """Invalidate cached menu queries on 500/550 and lock grouped mode if needed."""
+        status = error.args[0] if error.args else None
+        if status not in (500, 550):
+            raise error
+        cached = self._hybrid_menu_items.pop(gw_id, None)
+        self._hybrid_menu_items_expires_at.pop(gw_id, None)
+        if cached is not None and len(cached) == 1:
+            self._hybrid_menu_grouped_mode.add(gw_id)
+
+    def _store_discovered_menu_items(
+        self,
+        gw_id: str,
+        core_items: list[Any],
+        discovered_ids: list[int],
+        working_queries: list[str],
+        incomplete: bool,
+    ) -> None:
+        """Persist menu queries and set TTL when any item had a transient 500."""
+        if gw_id in self._hybrid_menu_grouped_mode:
+            self._hybrid_menu_items[gw_id] = tuple(dict.fromkeys(working_queries))
+        else:
+            self._hybrid_menu_items[gw_id] = (
+                self._build_hybrid_menu_query(core_items, discovered_ids),
+            )
+        if incomplete:
+            self._hybrid_menu_items_expires_at[gw_id] = (
+                time.time() + _INCOMPLETE_MENU_CACHE_TTL_SECONDS
+            )
+        else:
+            self._hybrid_menu_items_expires_at.pop(gw_id, None)
+
+    def get_menu_items(
+        self, gw_id: str, include_hybrid_items: bool = False
+    ) -> list[dict[str, Any]]:
+        """Get core menu items and, when requested, optional hybrid values."""
+        cached_queries = self._get_cached_menu_queries(gw_id, include_hybrid_items)
+        if cached_queries is not None:
+            try:
+                cached_items: list[dict[str, Any]] = []
+                for query in cached_queries:
+                    part = self._get(_menu_items_path(self.__api_url, gw_id, query))
+                    if part:
+                        cached_items.extend(part)
+            except ConnectionException as error:
+                self._handle_cached_menu_error(gw_id, error)
+            else:
+                return cached_items
+
+        core_query = MenuItemNames.core_values()
+        items = self._get(_menu_items_path(self.__api_url, gw_id, core_query))
+        if items is None or not include_hybrid_items:
+            return items or []
+
+        core_snapshot = list(items)
+        discovered_ids: list[int] = []
+        working_queries: list[str] = [core_query]
+        incomplete = False
+        for group in MenuItemNames.hybrid_groups():
+            group_query = ",".join(str(item.value) for item in group)
+            try:
+                additional_items = self._get(
+                    _menu_items_path(self.__api_url, gw_id, group_query)
+                )
+                group_ids = _collect_menu_item_ids(additional_items or [], group)
+                group_queries = [group_query] if additional_items else []
+            except ConnectionException as error:
+                _raise_unless_http_500(error)
+                additional_items, group_ids, group_queries = [], [], []
+                for menu_item in group:
+                    item_path = _menu_items_path(
+                        self.__api_url, gw_id, str(menu_item.value)
+                    )
+                    try:
+                        item_response = self._get(item_path)
+                    except ConnectionException as item_error:
+                        _raise_unless_http_500(item_error)
+                        incomplete = True
+                        _LOGGER.debug(
+                            "Skipping unsupported GALEVO menu item %s",
+                            menu_item.value,
+                        )
+                        continue
+                    _record_menu_item_response(
+                        additional_items, group_ids, group_queries, menu_item, item_response
+                    )
+            _record_menu_group_result(
+                items, discovered_ids, working_queries, additional_items, group_ids, group_queries
+            )
+
+        self._store_discovered_menu_items(
+            gw_id, core_snapshot, discovered_ids, working_queries, incomplete
+        )
+        return items
 
     def set_property(
         self,
@@ -454,7 +732,7 @@ class AristonAPI:
         )
         if thermostat_time_progs is not None:
             return thermostat_time_progs
-        return dict()
+        return {}
 
     def set_holiday(
         self,
@@ -464,6 +742,23 @@ class AristonAPI:
         """Set holidays"""
         self._post(
             f"{self.__api_url}{ARISTON_REMOTE}/{PlantData.PD}/{gw_id}/holiday",
+            {
+                "new": holiday_end_date,
+            },
+        )
+
+    def set_velis_slp_holiday(
+        self,
+        gw_id: str,
+        holiday_end_date: Optional[str],
+    ) -> None:
+        """Set holiday on a Velis Slp (Nuos) device.
+
+        Pass an ISO-formatted end date string to schedule the holiday, or
+        ``None`` to clear it.
+        """
+        self._post(
+            f"{self.__api_url}{ARISTON_VELIS}/{PlantData.Slp.value}/{gw_id}/holiday",
             {
                 "new": holiday_end_date,
             },
@@ -485,9 +780,13 @@ class AristonAPI:
         params: Optional[dict[str, Any]] = None,
         body: Any = None,
         is_retry: bool = False,
-        retry_count: int = 0,
+        rate_limit_retry: bool = False,
     ) -> Optional[dict[str, Any]]:
         """Request with requests"""
+        if not rate_limit_retry and time.time() < self._blocked_until:
+            raise self._rate_limit_exception(
+                "Rate limited; skipping request until the block window ends"
+            )
         headers: dict[str, Any] = {
             "User-Agent": self.__user_agent,
             "ar.authToken": self.__token,
@@ -513,38 +812,8 @@ class AristonAPI:
                 case 404:
                     return None
                 case 429:
-                    content = response.content.decode()
-                    if retry_count >= self.__max_retries:
-                        raise ConnectionException(response.status_code, content)
-                    wait_seconds = self.__retry_after_seconds(
-                        response.headers.get("Retry-After"), retry_count
-                    )
-                    _LOGGER.warning(
-                        "Ariston cloud rate-limited request (429), "
-                        "retrying in %s s (attempt %s/%s)",
-                        wait_seconds,
-                        retry_count + 1,
-                        self.__max_retries,
-                    )
-                    time.sleep(wait_seconds)
-                    return self.__request(
-                        method, path, params, body, is_retry, retry_count + 1
-                    )
-                case _ if response.status_code >= 500:
-                    if retry_count >= self.__max_retries:
-                        raise ConnectionException(response.status_code)
-                    wait_seconds = self.__backoff_seconds(retry_count)
-                    _LOGGER.warning(
-                        "Ariston cloud returned %s, retrying in %s s "
-                        "(attempt %s/%s)",
-                        response.status_code,
-                        wait_seconds,
-                        retry_count + 1,
-                        self.__max_retries,
-                    )
-                    time.sleep(wait_seconds)
-                    return self.__request(
-                        method, path, params, body, is_retry, retry_count + 1
+                    return self.__handle_rate_limit(
+                        response, is_retry, method, path, params, body
                     )
                 case _:
                     if not is_retry:
@@ -552,6 +821,8 @@ class AristonAPI:
                         return self.__request(method, path, params, body, True)
                     raise ConnectionException(response.status_code)
 
+        if time.time() >= self._blocked_until:
+            self._rate_limit_streak = 0
         if len(response.content) > 0:
             json = response.json()
             _LOGGER.debug("Response %s", json)
@@ -563,9 +834,145 @@ class AristonAPI:
         """POST request"""
         return self.__request("POST", path, None, body)
 
+    def __handle_rate_limit(
+        self,
+        response,
+        is_retry: bool,
+        method: str,
+        path: str,
+        params: Optional[dict[str, Any]],
+        body: Any,
+    ) -> Optional[dict[str, Any]]:
+        """Sleep out the 429 block window, retry once, per-instance deadline."""
+        content = response.content
+        headers = getattr(response, "headers", None)
+        retry_plan = self._prepare_rate_limit_retry(content, headers, is_retry)
+        if retry_plan is not None:
+            wait_seconds, epoch = retry_plan
+            time.sleep(wait_seconds)
+            if self._claim_rate_limit_retry(epoch):
+                try:
+                    return self.__request(method, path, params, body, True, True)
+                finally:
+                    self._rate_limit_retry_in_flight = False
+        raise self._rate_limit_exception(content.decode())
+
     def _get(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         """GET request"""
         return self.__request("GET", path, params, None)
+
+    def _r2_session(self) -> requests.Session:
+        """Lazily create the R2 requests session (holds the auth cookies)."""
+        if self.__r2_requests_session is None:
+            self.__r2_requests_session = requests.Session()
+            self.__r2_requests_session.headers["User-Agent"] = ARISTON_R2_USER_AGENT
+        return self.__r2_requests_session
+
+    def _r2_login(self) -> None:
+        """Log in to the R2 web app (form + anti-forgery token, cookie session)."""
+        self.__r2_logged_in = False
+        session = self._r2_session()
+        login_page = session.get(ARISTON_R2_LOGIN_PAGE)
+        if login_page.status_code != 200:
+            raise ConnectionException(
+                f"R2 login page returned HTTP {login_page.status_code}"
+            )
+        match = re.search(
+            r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', login_page.text
+        )
+        if match is None:
+            raise ConnectionException(
+                "R2 login page has no __RequestVerificationToken"
+            )
+        login = session.post(
+            ARISTON_R2_LOGIN_PAGE,
+            data={
+                "__RequestVerificationToken": match.group(1),
+                "email": self.__username,
+                "password": self.__password,
+                "rememberMe": "false",
+            },
+            allow_redirects=False,
+        )
+        if login.status_code not in (200, 302):
+            raise ConnectionException(f"R2 login returned HTTP {login.status_code}")
+        self.__r2_logged_in = True
+
+    def _r2_get_slp_plant_data(self, gw_id: str) -> dict[str, Any]:
+        """Read the Nuos Split plant data through the R2 web app."""
+        response = self._r2_session().get(ARISTON_R2_SLP_GET_DATA.format(gw_id))
+        if response.status_code != 200:
+            raise ConnectionException(
+                f"R2 GetData returned HTTP {response.status_code}"
+            )
+        try:
+            body = response.json()
+            return body["data"]["plantData"]
+        except (KeyError, ValueError) as err:
+            # An expired R2 forms-auth session redirects to the login page:
+            # HTTP 200 text/html. Surface as ConnectionException so the
+            # caller's fresh-login retry fires.
+            raise ConnectionException(
+                "R2 GetData returned no plant data (session expired?)"
+            ) from err
+
+    def _r2_post_set_data(self, gw_id: str, payload: dict[str, Any]) -> None:
+        """POST the R2 SetData envelope and validate the response."""
+        response = self._r2_session().post(
+            ARISTON_R2_SLP_SET_DATA.format(gw_id),
+            json=payload,
+            headers={"X-Requested-With": "XMLHttpRequest"},
+        )
+        if response.status_code != 200:
+            raise ConnectionException(
+                f"R2 SetData returned HTTP {response.status_code}"
+            )
+        try:
+            body = response.json()
+        except ValueError as err:
+            raise ConnectionException(
+                "R2 SetData returned a non-JSON body (session expired?)"
+            ) from err
+        if isinstance(body, dict) and body.get("success") is False:
+            raise ConnectionException(f"R2 SetData reported failure: {body}")
+
+    def set_nuos_mode_via_r2(self, gw_id: str, value: NuosSplitOperativeMode) -> None:
+        """Set a Nuos Split operative mode through the R2 web app.
+
+        api/v2 operativeMode accepts values 1+ but silently drops 0 (GREEN);
+        this endpoint applies every value — it is what the official app uses.
+        """
+        if not self.__r2_logged_in:
+            self._r2_login()
+        try:
+            plant_data = self._r2_get_slp_plant_data(gw_id)
+        except ConnectionException:
+            # Session may have expired; one fresh login, then retry the read.
+            self._r2_login()
+            plant_data = self._r2_get_slp_plant_data(gw_id)
+        self._r2_post_set_data(
+            gw_id, self._build_nuos_r2_payload(plant_data, value.value)
+        )
+
+    def set_nuos_plant_mode_via_r2(
+        self, gw_id: str, value: NuosSplitPlantMode
+    ) -> None:
+        """Set the Nuos Split plant mode (Manual / Program) via the R2 web app.
+
+        The official app writes it as ``viewModel.plantMode`` in the same
+        PlantHomeSlp/SetData envelope used for the operative mode; the cloud
+        then reports it back as ``mode`` in slpPlantData.
+        """
+        if not self.__r2_logged_in:
+            self._r2_login()
+        try:
+            plant_data = self._r2_get_slp_plant_data(gw_id)
+        except ConnectionException:
+            self._r2_login()
+            plant_data = self._r2_get_slp_plant_data(gw_id)
+        self._r2_post_set_data(
+            gw_id, self._build_nuos_r2_payload(plant_data, plant_mode=value.value)
+        )
 
     async def async_connect(self) -> bool:
         """Async login to ariston cloud and get token"""
@@ -584,6 +991,8 @@ class AristonAPI:
             return True
 
         except Exception as error:
+            if isinstance(error, ConnectionException) and error.args[:1] == (429,):
+                raise
             raise ConnectionException() from error
 
     async def async_get_detailed_devices(self) -> list[Any]:
@@ -593,7 +1002,7 @@ class AristonAPI:
         )
         if detailed_devices is not None:
             return list(detailed_devices)
-        return list()
+        return []
 
     async def async_get_detailed_velis_devices(self) -> list[Any]:
         """Async get detailed cloud devices"""
@@ -602,7 +1011,7 @@ class AristonAPI:
         )
         if detailed_velis_devices is not None:
             return list(detailed_velis_devices)
-        return list()
+        return []
 
     async def async_get_devices(self) -> list[Any]:
         """Async get cloud devices"""
@@ -611,7 +1020,7 @@ class AristonAPI:
         )
         if devices is not None:
             return list(devices)
-        return list()
+        return []
 
     async def async_get_features_for_device(
         self, gw_id: str
@@ -628,7 +1037,7 @@ class AristonAPI:
         )
         if energy_account is not None:
             return energy_account
-        return dict()
+        return {}
 
     async def async_get_consumptions_sequences(
         self, gw_id: str, usages: str
@@ -639,7 +1048,7 @@ class AristonAPI:
         )
         if consumptions_sequences is not None:
             return list(consumptions_sequences)
-        return list()
+        return []
 
     async def async_get_consumptions_settings(self, gw_id: str) -> dict[str, Any]:
         """Async get consumption settings"""
@@ -649,7 +1058,7 @@ class AristonAPI:
         )
         if consumptions_settings is not None:
             return consumptions_settings
-        return dict()
+        return {}
 
     async def async_set_consumptions_settings(
         self,
@@ -666,18 +1075,139 @@ class AristonAPI:
         self, gw_id: str, features: dict[str, Any], culture: str, umsys: str
     ) -> dict[str, Any]:
         """Async get device properties"""
-        properties = await self._async_post(
-            f"{self.__api_url}{ARISTON_REMOTE}/{ARISTON_DATA_ITEMS}/{gw_id}/get?umsys={umsys}",
+        path = f"{self.__api_url}{ARISTON_REMOTE}/{ARISTON_DATA_ITEMS}/{gw_id}/get?umsys={umsys}"
+        items = self.get_items(features)
+        try:
+            properties = await self._async_request_properties(
+                path, items, features, culture, False
+            )
+        except (ConnectionException, asyncio.TimeoutError) as error:
+            if (
+                isinstance(error, ConnectionException)
+                and error.args[:1] != (500,)
+            ) or not items:
+                raise
+            _LOGGER.warning(
+                "GALEVO properties batch failed with HTTP 500 or timed out; retrying in pairs"
+            )
+            properties = await self._async_recover_properties(
+                path, items, features, culture, error
+            )
+        if properties is not None:
+            return properties
+        return {}
+
+    async def _async_request_properties(
+        self,
+        path: str,
+        items: list[dict[str, Any]],
+        features: dict[str, Any],
+        culture: str,
+        use_cache: bool,
+    ) -> Any:
+        """Request a group of GALEVO properties."""
+        return await self._async_post(
+            path,
             {
-                "useCache": False,
-                "items": self.get_items(features),
+                "useCache": use_cache,
+                "items": items,
                 "features": features,
                 "culture": culture,
             },
+            timeout_seconds=90,
         )
-        if properties is not None:
-            return properties
-        return dict()
+
+    async def _async_cached_property(
+        self,
+        path: str,
+        item: dict[str, Any],
+        features: dict[str, Any],
+        culture: str,
+    ) -> Any:
+        """Retry a property with the provider cache after a server error or timeout."""
+        _LOGGER.warning(
+            "GALEVO property %s failed or timed out; trying cached value",
+            item["id"],
+        )
+        try:
+            return await self._async_request_properties(
+                path, [item], features, culture, True
+            )
+        except ConnectionException as error:
+            _LOGGER.warning(
+                "GALEVO property %s also failed with cache (HTTP %s)",
+                item["id"],
+                error.args[0] if error.args else "unknown",
+            )
+            raise
+
+    async def _async_recover_property(
+        self,
+        path: str,
+        item: dict[str, Any],
+        features: dict[str, Any],
+        culture: str,
+    ) -> Any:
+        """Retry one property fresh, then cached on server error or timeout."""
+        try:
+            return await self._async_request_properties(
+                path, [item], features, culture, False
+            )
+        except (ConnectionException, asyncio.TimeoutError) as error:
+            if isinstance(error, ConnectionException) and error.args[:1] != (500,):
+                raise
+            return await self._async_cached_property(path, item, features, culture)
+
+    async def _async_recover_property_chunk(
+        self,
+        path: str,
+        chunk: list[dict[str, Any]],
+        features: dict[str, Any],
+        culture: str,
+    ) -> list[dict[str, Any]]:
+        """Retry a pair, splitting on server error or timeout."""
+        try:
+            response = await self._async_request_properties(
+                path, chunk, features, culture, False
+            )
+        except (ConnectionException, asyncio.TimeoutError) as error:
+            if isinstance(error, ConnectionException) and error.args[:1] != (500,):
+                raise
+            if len(chunk) == 1:
+                response = await self._async_cached_property(
+                    path, chunk[0], features, culture
+                )
+                return response.get("items", []) if response else []
+            recovered = []
+            for item in chunk:
+                response = await self._async_recover_property(
+                    path, item, features, culture
+                )
+                if response:
+                    recovered.extend(response.get("items", []))
+            return recovered
+        return response.get("items", []) if response else []
+
+    async def _async_recover_properties(
+        self,
+        path: str,
+        items: list[dict[str, Any]],
+        features: dict[str, Any],
+        culture: str,
+        initial_error: ConnectionException | asyncio.TimeoutError,
+    ) -> dict[str, Any]:
+        """Collect pair retries, preserving the original error if none succeed."""
+        properties = {"features": features, "items": []}
+        for index in range(0, len(items), 2):
+            chunk = items[index : index + 2]
+            properties["items"].extend(
+                await self._async_recover_property_chunk(
+                    path, chunk, features, culture
+                )
+            )
+        if not properties["items"]:
+            raise initial_error
+        return properties
 
     async def async_get_bsb_plant_data(self, gw_id: str) -> dict[str, Any]:
         """Get BSB plant data."""
@@ -686,7 +1216,7 @@ class AristonAPI:
         )
         if data is not None:
             return data
-        return dict()
+        return {}
 
     async def async_get_velis_plant_data(
         self, plant_data: PlantData, gw_id: str
@@ -697,7 +1227,7 @@ class AristonAPI:
         )
         if med_plant_data is not None:
             return med_plant_data
-        return dict()
+        return {}
 
     async def async_get_velis_plant_settings(
         self, plant_data: PlantData, gw_id: str
@@ -708,16 +1238,72 @@ class AristonAPI:
         )
         if med_plant_settings is not None:
             return med_plant_settings
-        return dict()
+        return {}
 
-    async def async_get_menu_items(self, gw_id: str) -> list[dict[str, Any]]:
-        """Async get menu items"""
-        items = await self._async_get(
-            f"{self.__api_url}{ARISTON_MENU_ITEMS}/{gw_id}?menuItems={MenuItemNames.values()}"
+    async def async_get_menu_items(
+        self, gw_id: str, include_hybrid_items: bool = False
+    ) -> list[dict[str, Any]]:
+        """Async get core menu items and optional hybrid values."""
+        cached_queries = self._get_cached_menu_queries(gw_id, include_hybrid_items)
+        if cached_queries is not None:
+            try:
+                cached_items: list[dict[str, Any]] = []
+                for query in cached_queries:
+                    part = await self._async_get(
+                        _menu_items_path(self.__api_url, gw_id, query)
+                    )
+                    if part:
+                        cached_items.extend(part)
+            except ConnectionException as error:
+                self._handle_cached_menu_error(gw_id, error)
+            else:
+                return cached_items
+
+        core_query = MenuItemNames.core_values()
+        items = await self._async_get(_menu_items_path(self.__api_url, gw_id, core_query))
+        if items is None or not include_hybrid_items:
+            return items or []
+
+        core_snapshot = list(items)
+        discovered_ids: list[int] = []
+        working_queries: list[str] = [core_query]
+        incomplete = False
+        for group in MenuItemNames.hybrid_groups():
+            group_query = ",".join(str(item.value) for item in group)
+            try:
+                additional_items = await self._async_get(
+                    _menu_items_path(self.__api_url, gw_id, group_query)
+                )
+                group_ids = _collect_menu_item_ids(additional_items or [], group)
+                group_queries = [group_query] if additional_items else []
+            except ConnectionException as error:
+                _raise_unless_http_500(error)
+                additional_items, group_ids, group_queries = [], [], []
+                for menu_item in group:
+                    item_path = _menu_items_path(
+                        self.__api_url, gw_id, str(menu_item.value)
+                    )
+                    try:
+                        item_response = await self._async_get(item_path)
+                    except ConnectionException as item_error:
+                        _raise_unless_http_500(item_error)
+                        incomplete = True
+                        _LOGGER.debug(
+                            "Skipping unsupported GALEVO menu item %s",
+                            menu_item.value,
+                        )
+                        continue
+                    _record_menu_item_response(
+                        additional_items, group_ids, group_queries, menu_item, item_response
+                    )
+            _record_menu_group_result(
+                items, discovered_ids, working_queries, additional_items, group_ids, group_queries
+            )
+
+        self._store_discovered_menu_items(
+            gw_id, core_snapshot, discovered_ids, working_queries, incomplete
         )
-        if items is not None:
-            return items
-        return list()
+        return items
 
     async def async_set_property(
         self,
@@ -784,6 +1370,173 @@ class AristonAPI:
                 "new": value.value,
             },
         )
+
+    @staticmethod
+    def _build_nuos_r2_payload(
+        plant_data: dict[str, Any],
+        op_mode: Optional[int] = None,
+        plant_mode: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Build the R2 PlantHomeSlp/SetData envelope.
+
+        Mirrors the official web app: the cached plantData is echoed back
+        and only the viewModel fields change. ``op_mode`` is the operative
+        mode (GREEN, COMFORT...), ``plant_mode`` the Manual/Program switch
+        (``NuosSplitPlantMode``). ``None`` keeps the current cloud value.
+        """
+        if op_mode is None:
+            op_mode = plant_data.get("opMode")
+        if plant_mode is None:
+            plant_mode = plant_data.get("mode")
+        return {
+            "plantData": {
+                "__type__": ["my.entities.entityiface", "my.entities.slpplantdata"],
+                "gatewayId": plant_data.get("gw"),
+                "on": plant_data.get("on"),
+                "mode": plant_data.get("mode"),
+                "waterTemp": plant_data.get("waterTemp"),
+                "comfortTemp": plant_data.get("comfortTemp"),
+                "reducedTemp": plant_data.get("reducedTemp"),
+                "procReqTemp": plant_data.get("procReqTemp"),
+                "opMode": plant_data.get("opMode"),
+                "holidayUntil": plant_data.get("holidayUntil"),
+                "boostOn": plant_data.get("boostOn"),
+                "hpState": plant_data.get("hpState"),
+            },
+            "viewModel": {
+                "on": plant_data.get("on"),
+                "plantMode": plant_mode,
+                "opMode": op_mode,
+                "boostOn": plant_data.get("boostOn"),
+                "comfortTemp": plant_data.get("comfortTemp"),
+                "holidayUntil": plant_data.get("holidayUntil"),
+            },
+        }
+
+    async def _async_r2_login(self) -> None:
+        """Log in to the R2 web app (form + anti-forgery token, cookie session)."""
+        self.__r2_logged_in = False
+        async with aiohttp.ClientSession(
+            cookie_jar=self._r2_cookies(),
+            headers={"User-Agent": ARISTON_R2_USER_AGENT},
+        ) as session:
+            async with session.get(ARISTON_R2_LOGIN_PAGE) as response:
+                html = await response.text()
+                if response.status != 200:
+                    raise ConnectionException(
+                        f"R2 login page returned HTTP {response.status}"
+                    )
+                match = re.search(
+                    r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', html
+                )
+                if match is None:
+                    raise ConnectionException(
+                        "R2 login page has no __RequestVerificationToken"
+                    )
+                verification_token = match.group(1)
+
+            async with session.post(
+                ARISTON_R2_LOGIN_PAGE,
+                data={
+                    "__RequestVerificationToken": verification_token,
+                    "email": self.__username,
+                    "password": self.__password,
+                    "rememberMe": "false",
+                },
+                allow_redirects=False,
+            ) as response:
+                if response.status not in (200, 302):
+                    raise ConnectionException(
+                        f"R2 login returned HTTP {response.status}"
+                    )
+        self.__r2_logged_in = True
+
+    async def _async_r2_get_slp_plant_data(self, gw_id: str) -> dict[str, Any]:
+        """Read the Nuos Split plant data through the R2 web app."""
+        async with aiohttp.ClientSession(
+            cookie_jar=self._r2_cookies(),
+            headers={"User-Agent": ARISTON_R2_USER_AGENT},
+        ) as session:
+            async with session.get(
+                ARISTON_R2_SLP_GET_DATA.format(gw_id)
+            ) as response:
+                if response.status != 200:
+                    raise ConnectionException(
+                        f"R2 GetData returned HTTP {response.status}"
+                    )
+                try:
+                    body = await response.json()
+                    return body["data"]["plantData"]
+                except (aiohttp.ContentTypeError, KeyError, ValueError) as err:
+                    # An expired R2 forms-auth session redirects to the login
+                    # page: HTTP 200 text/html. Surface as ConnectionException
+                    # so the caller's fresh-login retry fires.
+                    raise ConnectionException(
+                        "R2 GetData returned no plant data (session expired?)"
+                    ) from err
+
+    async def async_set_nuos_mode_via_r2(
+        self, gw_id: str, value: NuosSplitOperativeMode
+    ) -> None:
+        """Set a Nuos Split operative mode through the R2 web app.
+
+        api/v2 operativeMode accepts values 1+ but silently drops 0 (GREEN);
+        this endpoint applies every value — it is what the official app uses.
+        """
+        if not self.__r2_logged_in:
+            await self._async_r2_login()
+        try:
+            plant_data = await self._async_r2_get_slp_plant_data(gw_id)
+        except ConnectionException:
+            # Session may have expired; one fresh login, then retry the read.
+            await self._async_r2_login()
+            plant_data = await self._async_r2_get_slp_plant_data(gw_id)
+        payload = self._build_nuos_r2_payload(plant_data, value.value)
+        await self._async_r2_post_set_data(gw_id, payload)
+
+    async def async_set_nuos_plant_mode_via_r2(
+        self, gw_id: str, value: NuosSplitPlantMode
+    ) -> None:
+        """Async set the Nuos Split plant mode (Manual / Program) via R2."""
+        if not self.__r2_logged_in:
+            await self._async_r2_login()
+        try:
+            plant_data = await self._async_r2_get_slp_plant_data(gw_id)
+        except ConnectionException:
+            await self._async_r2_login()
+            plant_data = await self._async_r2_get_slp_plant_data(gw_id)
+        payload = self._build_nuos_r2_payload(plant_data, plant_mode=value.value)
+        await self._async_r2_post_set_data(gw_id, payload)
+
+    async def _async_r2_post_set_data(
+        self, gw_id: str, payload: dict[str, Any]
+    ) -> None:
+        """POST the R2 SetData envelope and validate the response."""
+        async with aiohttp.ClientSession(
+            cookie_jar=self._r2_cookies(),
+            headers={
+                "User-Agent": ARISTON_R2_USER_AGENT,
+                "X-Requested-With": "XMLHttpRequest",
+            },
+        ) as session:
+            async with session.post(
+                ARISTON_R2_SLP_SET_DATA.format(gw_id), json=payload
+            ) as response:
+                if response.status != 200:
+                    raise ConnectionException(
+                        f"R2 SetData returned HTTP {response.status}"
+                    )
+                try:
+                    body = await response.json()
+                except (aiohttp.ContentTypeError, ValueError) as err:
+                    # An expired session turns the POST into a redirect to
+                    # the login page (HTTP 200 text/html) — auth failure,
+                    # not success.
+                    raise ConnectionException(
+                        "R2 SetData returned a non-JSON body (session expired?)"
+                    ) from err
+        if isinstance(body, dict) and body.get("success") is False:
+            raise ConnectionException(f"R2 SetData reported failure: {body}")
 
     async def async_set_bsb_mode(self, gw_id: str, value: BsbOperativeMode) -> None:
         """Async set Bsb mode"""
@@ -963,6 +1716,23 @@ class AristonAPI:
             },
         )
 
+    async def async_set_velis_slp_holiday(
+        self,
+        gw_id: str,
+        holiday_end_date: Optional[str],
+    ) -> None:
+        """Async set holiday on a Velis Slp (Nuos) device.
+
+        Pass an ISO-formatted end date string to schedule the holiday, or
+        ``None`` to clear it.
+        """
+        await self._async_post(
+            f"{self.__api_url}{ARISTON_VELIS}/{PlantData.Slp.value}/{gw_id}/holiday",
+            {
+                "new": holiday_end_date,
+            },
+        )
+
     async def async_get_bus_errors(self, gw_id: str) -> list[Any]:
         """Async get bus errors"""
         bus_errors = await self._async_get(
@@ -979,9 +1749,14 @@ class AristonAPI:
         params: Optional[dict[str, Any]] = None,
         body: Any = None,
         is_retry: bool = False,
-        retry_count: int = 0,
+        timeout_seconds: int = 30,
+        rate_limit_retry: bool = False,
     ) -> Optional[dict[str, Any]]:
         """Async request with aiohttp"""
+        if not rate_limit_retry and time.time() < self._blocked_until:
+            raise self._rate_limit_exception(
+                "Rate limited; skipping request until the block window ends"
+            )
         headers: dict[str, Any] = {
             "User-Agent": self.__user_agent,
             "ar.authToken": self.__token,
@@ -994,9 +1769,9 @@ class AristonAPI:
             params,
         )
 
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=30)
-        ) as session:
+        # GALEVO property batches can take longer than other API requests.
+        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             response = await session.request(
                 method, path, params=params, json=body, headers=headers
             )
@@ -1007,7 +1782,7 @@ class AristonAPI:
                         if not is_retry:
                             if await self.async_connect():
                                 return await self.__async_request(
-                                    method, path, params, body, True
+                                    method, path, params, body, True, timeout_seconds
                                 )
                             raise ConnectionException(
                                 "Login failed (password changed?)"
@@ -1016,47 +1791,25 @@ class AristonAPI:
                     case 404:
                         return None
                     case 429:
-                        content = await response.content.read()
-                        if retry_count >= self.__max_retries:
-                            raise ConnectionException(response.status, content)
-                        wait_seconds = self.__retry_after_seconds(
-                            response.headers.get("Retry-After"), retry_count
-                        )
-                        _LOGGER.warning(
-                            "Ariston cloud rate-limited request (429), "
-                            "retrying in %s s (attempt %s/%s)",
-                            wait_seconds,
-                            retry_count + 1,
-                            self.__max_retries,
-                        )
-                        await asyncio.sleep(wait_seconds)
-                        return await self.__async_request(
-                            method, path, params, body, is_retry, retry_count + 1
-                        )
-                    case _ if response.status >= 500:
-                        if retry_count >= self.__max_retries:
-                            raise ConnectionException(response.status)
-                        wait_seconds = self.__backoff_seconds(retry_count)
-                        _LOGGER.warning(
-                            "Ariston cloud returned %s, retrying in %s s "
-                            "(attempt %s/%s)",
-                            response.status,
-                            wait_seconds,
-                            retry_count + 1,
-                            self.__max_retries,
-                        )
-                        await asyncio.sleep(wait_seconds)
-                        return await self.__async_request(
-                            method, path, params, body, is_retry, retry_count + 1
+                        return await self.__async_handle_rate_limit(
+                            response,
+                            is_retry,
+                            method,
+                            path,
+                            params,
+                            body,
+                            timeout_seconds,
                         )
                     case _:
                         if not is_retry:
                             await asyncio.sleep(5)
                             return await self.__async_request(
-                                method, path, params, body, True
+                                method, path, params, body, True, timeout_seconds
                             )
                         raise ConnectionException(response.status)
 
+            if time.time() >= self._blocked_until:
+                self._rate_limit_streak = 0
             if response.content_length and response.content_length > 0:
                 json = await response.json()
                 _LOGGER.debug("Response %s", json)
@@ -1064,9 +1817,39 @@ class AristonAPI:
 
             return None
 
-    async def _async_post(self, path: str, body: Any) -> Any:
+    async def _async_post(
+        self, path: str, body: Any, timeout_seconds: int = 30
+    ) -> Any:
         """Async POST request"""
-        return await self.__async_request("POST", path, None, body)
+        return await self.__async_request(
+            "POST", path, None, body, timeout_seconds=timeout_seconds
+        )
+
+    async def __async_handle_rate_limit(
+        self,
+        response,
+        is_retry: bool,
+        method: str,
+        path: str,
+        params: Optional[dict[str, Any]],
+        body: Any,
+        timeout_seconds: int,
+    ) -> Optional[dict[str, Any]]:
+        """Sleep out the 429 block window, retry once, share the deadline."""
+        content = await response.content.read()
+        headers = getattr(response, "headers", None)
+        retry_plan = self._prepare_rate_limit_retry(content, headers, is_retry)
+        if retry_plan is not None:
+            wait_seconds, epoch = retry_plan
+            await asyncio.sleep(wait_seconds)
+            if self._claim_rate_limit_retry(epoch):
+                try:
+                    return await self.__async_request(
+                        method, path, params, body, True, timeout_seconds, True
+                    )
+                finally:
+                    self._rate_limit_retry_in_flight = False
+        raise self._rate_limit_exception(content)
 
     async def _async_get(
         self, path: str, params: Optional[dict[str, Any]] = None
